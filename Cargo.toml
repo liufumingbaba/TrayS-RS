@@ -2,6 +2,7 @@
 name = "trays-rs"
 version = "2.0.0"
 edition = "2021"
+license = "MIT"
 description = "Modern Rust rewrite of TrayS: Windows taskbar styler, icon centering, and low-overhead hardware monitor"
 
 [dependencies]
