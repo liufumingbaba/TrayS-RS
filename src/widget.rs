@@ -6,10 +6,10 @@ use parking_lot::RwLock;
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::process::Command;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
@@ -29,18 +29,19 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowExW, GetCursorPos, GetMessageW, GetWindowRect, KillTimer,
-    LoadCursorW, LoadIconW, LoadImageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetParent, SetTimer, SetWindowLongW,
-    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS, CS_HREDRAW,
-    CS_VREDRAW, GWL_EXSTYLE, GWL_STYLE, HICON, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
-    IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LWA_ALPHA, LWA_COLORKEY, MF_SEPARATOR, MF_STRING, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WM_COMMAND,
-    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW, GetCursorPos, GetMessageW,
+    GetWindowRect, IsWindow, KillTimer, LoadCursorW, LoadIconW, LoadImageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetParent, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWL_STYLE,
+    HICON, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE,
+    LR_SHARED, LWA_ALPHA, LWA_COLORKEY, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WM_USER,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 pub const MAIN_WND_CLASS: PCWSTR = w!("TraySRS_MainWnd");
@@ -50,6 +51,7 @@ const POPUP_WND_CLASS: PCWSTR = w!("TraySRS_PopupWnd");
 pub const WM_TRAY_ICON: u32 = WM_USER + 10;
 pub const WM_RELOAD_CONFIG: u32 = WM_USER + 8888;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 const TIMER_TASKBAR: usize = 1;
 const TIMER_MONITOR_PAINT: usize = 2;
@@ -87,6 +89,7 @@ struct DaemonState {
     main_hwnd: HWND,
     widget_hwnd: HWND,
     popup_hwnd: HWND,
+    last_tray_hwnd: HWND,
     tray_added: bool,
     tracking_mouse: bool,
     popup_visible: bool,
@@ -118,6 +121,24 @@ pub fn spawn_settings_window() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = Command::new(exe).arg("--settings").spawn();
     }
+}
+
+unsafe fn create_widget_window(hinst: HMODULE) -> Option<HWND> {
+    CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+        WIDGET_WND_CLASS,
+        w!("TrayS-RS Monitor"),
+        WS_POPUP,
+        0,
+        0,
+        240,
+        40,
+        HWND::default(),
+        None,
+        hinst,
+        None,
+    )
+    .ok()
 }
 
 pub fn run_daemon(open_settings_on_start: bool) {
@@ -178,21 +199,14 @@ pub fn run_daemon(open_settings_on_start: bool) {
         )
         .expect("Failed to create main daemon window");
 
-        let widget_hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
-            WIDGET_WND_CLASS,
-            w!("TrayS-RS Monitor"),
-            WS_POPUP,
-            0,
-            0,
-            240,
-            40,
-            HWND::default(),
-            None,
-            hinst,
-            None,
-        )
-        .expect("Failed to create widget window");
+        let widget_hwnd = create_widget_window(hinst).expect("Failed to create widget window");
+
+        let wm_tb = RegisterWindowMessageW(w!("TaskbarCreated"));
+        WM_TASKBAR_CREATED.store(wm_tb, Ordering::Relaxed);
+        if wm_tb != 0 {
+            // Allow TaskbarCreated from medium-integrity explorer.exe when running elevated
+            let _ = ChangeWindowMessageFilterEx(main_hwnd, wm_tb, MSGFLT_ALLOW, None);
+        }
 
         let popup_hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE,
@@ -224,6 +238,7 @@ pub fn run_daemon(open_settings_on_start: bool) {
                 main_hwnd,
                 widget_hwnd,
                 popup_hwnd,
+                last_tray_hwnd: TaskbarManager::primary_tray_hwnd().unwrap_or_default(),
                 tray_added: false,
                 tracking_mouse: false,
                 popup_visible: false,
@@ -490,18 +505,68 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let _ = DestroyMenu(menu);
 }
 
+unsafe fn recover_after_explorer_restart() {
+    let hinst = GetModuleHandleW(None).unwrap_or_default();
+    let cur_tray = TaskbarManager::primary_tray_hwnd().unwrap_or_default();
+    let need_recreate = STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|st| !IsWindow(st.widget_hwnd).as_bool()))
+            .unwrap_or(false)
+    });
+    let recreated = if need_recreate {
+        create_widget_window(hinst)
+    } else {
+        None
+    };
+
+    STATE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                if let Some(new_w) = recreated {
+                    st.widget_hwnd = new_w;
+                    st.is_floating_now = false;
+                    st.tracking_mouse = false;
+                }
+                st.last_tray_hwnd = cur_tray;
+                // Re-register tray icon after Explorer shell restart
+                st.tray_added = false;
+            }
+        }
+    });
+
+    apply_all_settings(true);
+}
+
 unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let wm_tb = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+    if wm_tb != 0 && msg == wm_tb {
+        recover_after_explorer_restart();
+        return LRESULT(0);
+    }
+
     match msg {
         WM_TIMER => {
             if wparam.0 == TIMER_TASKBAR {
+                let mut need_recover = false;
                 STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(st) = guard.as_mut() {
-                            let cfg = st.config.read().clone();
-                            st.taskbar.tick(&cfg, st.widget_width, false);
+                            let cur_tray = TaskbarManager::primary_tray_hwnd().unwrap_or_default();
+                            if !IsWindow(st.widget_hwnd).as_bool()
+                                || (!cur_tray.0.is_null() && cur_tray != st.last_tray_hwnd)
+                            {
+                                need_recover = true;
+                            } else {
+                                let cfg = st.config.read().clone();
+                                st.taskbar.tick(&cfg, st.widget_width, false);
+                            }
                         }
                     }
                 });
+                if need_recover {
+                    recover_after_explorer_restart();
+                }
             } else if wparam.0 == TIMER_MONITOR_PAINT {
                 let hwnds = STATE.with(|cell| {
                     cell.try_borrow().ok().and_then(|g| {
