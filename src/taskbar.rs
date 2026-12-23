@@ -61,6 +61,11 @@ impl TaskbarManager {
         }
     }
 
+    pub fn clear_caches(&mut self) {
+        self.last_icons_w.clear();
+        self.last_style.clear();
+    }
+
     pub fn primary_tray_hwnd() -> Option<HWND> {
         unsafe {
             let h = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok()?;

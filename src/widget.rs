@@ -31,7 +31,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW, GetCursorPos, GetMessageW,
-    GetWindowRect, IsWindow, KillTimer, LoadCursorW, LoadIconW, LoadImageW, PostQuitMessage,
+    GetParent, GetWindowRect, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW,
+    LoadImageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetParent, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow,
     TrackPopupMenu, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWL_STYLE,
@@ -393,6 +394,50 @@ unsafe fn compute_widget_size(widget_hwnd: HWND, cfg: &AppConfig) -> (i32, i32) 
     }
 }
 
+unsafe fn compute_embedded_widget_rect(tray: HWND, w: i32, cfg: &AppConfig) -> (i32, i32, i32, i32) {
+    let mut tray_rc = RECT::default();
+    let _ = GetWindowRect(tray, &mut tray_rc);
+    let tray_w = tray_rc.right - tray_rc.left;
+    let tray_h = (tray_rc.bottom - tray_rc.top).max(32);
+
+    let x = if cfg.monitor.position_left {
+        let mut left_x = 4;
+        if let Ok(rebar) = FindWindowExW(tray, HWND::default(), w!("ReBarWindow32"), PCWSTR::null()) {
+            let mut rrc = RECT::default();
+            if GetWindowRect(rebar, &mut rrc).is_ok() {
+                let rx = rrc.left - tray_rc.left;
+                if rx > 4 {
+                    left_x = rx;
+                }
+            }
+        }
+        if left_x <= 4 {
+            // Fallback during Explorer startup if ReBarWindow32 hasn't finished laying out yet:
+            // stay strictly to the right of Start / Search controls so we never overlap them.
+            for cls in [w!("Start"), w!("TrayDummySearchControl")] {
+                if let Ok(child) = FindWindowExW(tray, HWND::default(), cls, PCWSTR::null()) {
+                    let mut crc = RECT::default();
+                    if GetWindowRect(child, &mut crc).is_ok() {
+                        left_x = left_x.max(crc.right - tray_rc.left);
+                    }
+                }
+            }
+        }
+        left_x
+    } else {
+        let mut right_x = (tray_w - w - 8).max(0);
+        if let Ok(notify) = FindWindowExW(tray, HWND::default(), w!("TrayNotifyWnd"), PCWSTR::null()) {
+            let mut nrc = RECT::default();
+            if GetWindowRect(notify, &mut nrc).is_ok() {
+                right_x = (nrc.left - tray_rc.left - w - 6).max(0);
+            }
+        }
+        right_x
+    };
+
+    (x, 0, w, tray_h)
+}
+
 unsafe fn configure_widget_window_unlocked(widget_hwnd: HWND, cfg: &AppConfig, was_floating: bool) -> (i32, i32, bool) {
     let (w, h) = compute_widget_size(widget_hwnd, cfg);
     if !cfg.monitor.enabled {
@@ -447,36 +492,14 @@ unsafe fn configure_widget_window_unlocked(widget_hwnd: HWND, cfg: &AppConfig, w
                 let _ = SetLayeredWindowAttributes(widget_hwnd, COLORREF(0), 235, LWA_ALPHA);
             }
 
-            let mut tray_rc = RECT::default();
-            let _ = GetWindowRect(tray, &mut tray_rc);
-            let tray_w = tray_rc.right - tray_rc.left;
-
-            let x = if cfg.monitor.position_left {
-                let mut left_x = 4;
-                if let Ok(rebar) = FindWindowExW(tray, HWND::default(), w!("ReBarWindow32"), PCWSTR::null()) {
-                    let mut rrc = RECT::default();
-                    if GetWindowRect(rebar, &mut rrc).is_ok() {
-                        left_x = (rrc.left - tray_rc.left).max(4);
-                    }
-                }
-                left_x
-            } else {
-                let mut right_x = (tray_w - w - 8).max(0);
-                if let Ok(notify) = FindWindowExW(tray, HWND::default(), w!("TrayNotifyWnd"), PCWSTR::null()) {
-                    let mut nrc = RECT::default();
-                    if GetWindowRect(notify, &mut nrc).is_ok() {
-                        right_x = (nrc.left - tray_rc.left - w - 6).max(0);
-                    }
-                }
-                right_x
-            };
+            let (x, y, w, h) = compute_embedded_widget_rect(tray, w, cfg);
 
             let _ = SetWindowRgn(widget_hwnd, None, true);
             let _ = SetWindowPos(
                 widget_hwnd,
                 HWND::default(),
                 x,
-                0,
+                y,
                 w,
                 h,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
@@ -529,8 +552,9 @@ unsafe fn recover_after_explorer_restart() {
                     st.tracking_mouse = false;
                 }
                 st.last_tray_hwnd = cur_tray;
-                // Re-register tray icon after Explorer shell restart
+                // Re-register tray icon & clear stale taskbar caches after Explorer shell restart
                 st.tray_added = false;
+                st.taskbar.clear_caches();
             }
         }
     });
@@ -549,16 +573,52 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_TIMER => {
             if wparam.0 == TIMER_TASKBAR {
                 let mut need_recover = false;
+                let mut reposition: Option<(HWND, i32, i32, i32, i32)> = None;
                 STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(st) = guard.as_mut() {
                             let cur_tray = TaskbarManager::primary_tray_hwnd().unwrap_or_default();
-                            if !IsWindow(st.widget_hwnd).as_bool()
-                                || (!cur_tray.0.is_null() && cur_tray != st.last_tray_hwnd)
-                            {
+                            if cur_tray.0.is_null() {
+                                st.last_tray_hwnd = HWND::default();
+                                st.tray_added = false;
+                                return;
+                            }
+                            let cfg = st.config.read().clone();
+                            let widget_dead = !IsWindow(st.widget_hwnd).as_bool();
+                            let wrong_parent = cfg.monitor.enabled
+                                && !cfg.monitor.floating
+                                && !widget_dead
+                                && GetParent(st.widget_hwnd).unwrap_or_default() != cur_tray;
+                            if widget_dead || cur_tray != st.last_tray_hwnd || wrong_parent {
                                 need_recover = true;
                             } else {
-                                let cfg = st.config.read().clone();
+                                // Retry adding tray icon if Explorer's notification area wasn't ready on the first tick
+                                if cfg.show_tray_icon && !st.tray_added {
+                                    add_or_update_tray_icon(st, true);
+                                }
+                                // Continuously align embedded widget with live ReBarWindow32 / TrayNotifyWnd
+                                // so it never stays stuck at x=4 over Start/Search after Explorer restarts
+                                if cfg.monitor.enabled && !cfg.monitor.floating {
+                                    let (tx, ty, tw, th) =
+                                        compute_embedded_widget_rect(cur_tray, st.widget_width, &cfg);
+                                    let mut tray_rc = RECT::default();
+                                    let mut wrc = RECT::default();
+                                    let need_move = if GetWindowRect(cur_tray, &mut tray_rc).is_ok()
+                                        && GetWindowRect(st.widget_hwnd, &mut wrc).is_ok()
+                                    {
+                                        (wrc.left - tray_rc.left) != tx
+                                            || (wrc.top - tray_rc.top) != ty
+                                            || (wrc.right - wrc.left) != tw
+                                            || (wrc.bottom - wrc.top) != th
+                                            || !IsWindowVisible(st.widget_hwnd).as_bool()
+                                    } else {
+                                        true
+                                    };
+                                    if need_move {
+                                        st.widget_height = th;
+                                        reposition = Some((st.widget_hwnd, tx, ty, tw, th));
+                                    }
+                                }
                                 st.taskbar.tick(&cfg, st.widget_width, false);
                             }
                         }
@@ -566,6 +626,18 @@ unsafe extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 });
                 if need_recover {
                     recover_after_explorer_restart();
+                } else if let Some((wh, x, y, w, h)) = reposition {
+                    let _ = SetWindowPos(
+                        wh,
+                        HWND::default(),
+                        x,
+                        y,
+                        w,
+                        h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    let _ = ShowWindow(wh, SW_SHOWNOACTIVATE);
+                    let _ = InvalidateRect(wh, None, false);
                 }
             } else if wparam.0 == TIMER_MONITOR_PAINT {
                 let hwnds = STATE.with(|cell| {
