@@ -1,5 +1,7 @@
 # TrayS-RS
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MIT%20%2B%20NO%20CLAUDE%20(MITNC--1.0)-crimson.svg)](LICENSE)
+
 用 **Rust** 重构的现代化 Windows 任务栏美化与硬件监视工具（参考原版 [TrayS](https://github.com/cgbsmy/TrayS)），彻底解决原版 C++ 版本中 `IAccessible` COM 代理泄漏导致的任务栏卡顿、旧版 `WinRing0` 驱动冲突以及新显卡（如 AMD RDNA 4）温度读取失效等问题。
 
 ## 主要特性
@@ -65,3 +67,7 @@ cargo build --release
 - **AMD 显卡 (含 RDNA 4)**：通过官方 `amdadlx64.dll` (ADLX) 原生读取温度、热点、占用、显存、功耗、风扇转速。
 - **Intel 核显 / 其他 WDDM 2.0+ 显卡**：通过 Win32 `EnumDisplayDevicesW`（自动过滤 Oray / ToDesk / GameViewer 等虚拟显示适配器）+ 原生 PDH `\GPU Engine(*)` & `\GPU Adapter Memory(*)` 读取真实 GPU 占用与显存；无独立 GPU 温度传感器时任务栏自动展示真实 GPU 占用率。
 - **扩展建议（NVIDIA 独显）**：如需独立温度/功耗/风扇，可动态加载 `nvml.dll` 并填充 `SystemMetrics` 的 GPU 字段即可。
+
+## License
+
+Licensed under the **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** (`LicenseRef-MITNC-1.0`).
